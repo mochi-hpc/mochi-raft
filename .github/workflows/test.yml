@@ -48,9 +48,6 @@ jobs:
         cmake .. -DENABLE_TESTS=ON -DENABLE_EXAMPLES=ON
         make
         make test
-        make clean
-        cd ..
-        rm -rf build
 
     - name: Show test output
       if: always()
