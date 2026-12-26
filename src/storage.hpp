@@ -32,6 +32,7 @@ public:
              struct raft_entry** entries, size_t* n_entries);
 
     // Append entries to the log (synchronous for now).
+    // Any entry already at or after first_index is removed first.
     // The storage takes ownership of entry buffer data.
     int append(raft_index first_index,
                const struct raft_entry* entries, unsigned n);
@@ -90,7 +91,10 @@ private:
         std::string path;
         raft_index first_index;
         raft_index last_index;
+        uint64_t open_counter; // N in open-N, NOT_OPEN for closed segments
     };
+
+    static constexpr uint64_t NOT_OPEN = UINT64_MAX;
 
     int scan_segments(std::vector<SegmentInfo>& segments);
     int load_segment(const SegmentInfo& seg,

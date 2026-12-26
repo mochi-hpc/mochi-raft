@@ -290,6 +290,114 @@ TEST_F(StorageTest, TruncateEntries) {
     free_entries(loaded, n_loaded);
 }
 
+// Append n entries named "<prefix><i>" with the given term at index first
+static int append_entries(mraft::Storage& storage, raft_index first, int n,
+                          raft_term term, const std::string& prefix) {
+    std::vector<struct raft_entry> entries;
+    for (int i = 0; i < n; i++) {
+        entries.push_back(make_entry(term, prefix + std::to_string(i)));
+    }
+    int rv = storage.append(first, entries.data(), entries.size());
+    for (auto& e : entries) raft_free(e.buf.base);
+    return rv;
+}
+
+static std::string entry_data(const struct raft_entry& e) {
+    return {static_cast<const char*>(e.buf.base), e.buf.len};
+}
+
+// Load the log found in dir with a new instance and return the entries' data
+static std::vector<std::string> reload(abt_io_instance_id abt_io,
+                                       const std::string& dir,
+                                       raft_index* start_index) {
+    mraft::Storage storage(abt_io, dir);
+    raft_term term;
+    raft_id voted_for;
+    struct raft_entry* loaded = nullptr;
+    size_t n_loaded = 0;
+    std::vector<std::string> result;
+    EXPECT_EQ(storage.load(&term, &voted_for, start_index,
+                           &loaded, &n_loaded), 0);
+    for (size_t i = 0; i < n_loaded; i++) {
+        result.push_back(entry_data(loaded[i]));
+    }
+    free_entries(loaded, n_loaded);
+    return result;
+}
+
+TEST_F(StorageTest, AppendOverConflictingSuffix) {
+    mraft::Storage storage(abt_io_, test_dir_);
+    ASSERT_EQ(storage.init(), 0);
+
+    ASSERT_EQ(append_entries(storage, 1, 5, 1, "old-"), 0);
+    ASSERT_EQ(append_entries(storage, 4, 1, 2, "new-"), 0);
+
+    const struct raft_entry* cached = nullptr;
+    ASSERT_EQ(storage.get_entries(4, 1, &cached), 0);
+    EXPECT_EQ(cached->term, 2u);
+    EXPECT_EQ(entry_data(*cached), "new-0");
+    EXPECT_NE(storage.get_entries(5, 1, &cached), 0);
+
+    raft_index start_index = 0;
+    auto log = reload(abt_io_, test_dir_, &start_index);
+    EXPECT_EQ(start_index, 1u);
+    EXPECT_EQ(log, (std::vector<std::string>{"old-0", "old-1", "old-2", "new-0"}));
+}
+
+TEST_F(StorageTest, AppendOverConflictingSuffixAfterRestarts) {
+    // Each instance leaves an open segment behind, as a restarted server does
+    {
+        mraft::Storage storage(abt_io_, test_dir_);
+        ASSERT_EQ(storage.init(), 0);
+        ASSERT_EQ(append_entries(storage, 1, 3, 1, "a-"), 0);
+    }
+    auto restart_and_append = [this](raft_index first, int n, raft_term term,
+                                     const std::string& prefix) {
+        mraft::Storage storage(abt_io_, test_dir_);
+        raft_term current_term;
+        raft_id voted_for;
+        raft_index start_index;
+        struct raft_entry* loaded = nullptr;
+        size_t n_loaded = 0;
+        ASSERT_EQ(storage.load(&current_term, &voted_for, &start_index,
+                               &loaded, &n_loaded), 0);
+        free_entries(loaded, n_loaded);
+        ASSERT_EQ(append_entries(storage, first, n, term, prefix), 0);
+    };
+    raft_index start_index = 0;
+
+    restart_and_append(4, 3, 1, "b-");
+    // Conflict in the middle of the second segment
+    restart_and_append(5, 2, 2, "c-");
+    EXPECT_EQ(reload(abt_io_, test_dir_, &start_index),
+              (std::vector<std::string>{"a-0", "a-1", "a-2", "b-0",
+                                        "c-0", "c-1"}));
+
+    // Conflict in the first segment, discarding all the later ones
+    restart_and_append(2, 1, 3, "d-");
+    EXPECT_EQ(reload(abt_io_, test_dir_, &start_index),
+              (std::vector<std::string>{"a-0", "d-0"}));
+    EXPECT_EQ(start_index, 1u);
+}
+
+TEST_F(StorageTest, AppendOverConflictingSuffixAfterDiscard) {
+    mraft::Storage storage(abt_io_, test_dir_);
+    ASSERT_EQ(storage.init(), 0);
+
+    // Entries of 4MB, so that the segment holding entries 1-2 gets closed
+    std::string big(4 * 1024 * 1024, 'x');
+    ASSERT_EQ(append_entries(storage, 1, 2, 1, big), 0);
+    ASSERT_EQ(append_entries(storage, 3, 3, 1, "old-"), 0);
+
+    ASSERT_EQ(storage.discard_before(3), 0);
+    ASSERT_EQ(append_entries(storage, 4, 1, 2, "new-"), 0);
+
+    raft_index start_index = 0;
+    auto log = reload(abt_io_, test_dir_, &start_index);
+    EXPECT_EQ(start_index, 3u);
+    EXPECT_EQ(log, (std::vector<std::string>{"old-0", "new-0"}));
+}
+
 TEST_F(StorageTest, Bootstrap) {
     mraft::Storage storage(abt_io_, test_dir_);
     ASSERT_EQ(storage.init(), 0);
