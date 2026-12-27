@@ -61,6 +61,13 @@ protected:
     }
 
     void TearDown() override {
+        // Messages are one-way and a server cannot be destroyed while one of
+        // its handlers is queued or running: stop all the servers, then let the
+        // messages already sent be delivered before destroying any of them.
+        for (int i = 0; i < N; i++) {
+            if (servers_[i]) servers_[i]->shutdown();
+        }
+        yield_ms(500);
         for (int i = 0; i < N; i++) {
             servers_[i].reset();
         }
@@ -114,6 +121,25 @@ protected:
         return false;
     }
 
+    // wait_for_leader() returns as soon as one node considers itself leader,
+    // possibly before the others have received anything from it
+    bool wait_for_followers(int timeout_ms = 10000) {
+        auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < deadline) {
+            int leader = find_leader();
+            int followers = 0;
+            for (int i = 0; leader >= 0 && i < N; i++) {
+                if (i != leader && servers_[i]->state() == RAFT_FOLLOWER &&
+                    !servers_[i]->leader().second.empty())
+                    followers++;
+            }
+            if (followers == N - 1) return true;
+            yield_ms(10);
+        }
+        return false;
+    }
+
     std::string dirs_[N];
     abt_io_instance_id abt_io_ = ABT_IO_INSTANCE_NULL;
     std::unique_ptr<tl::engine> engines_[N];
@@ -134,6 +160,7 @@ TEST_F(ClusterTest, ThreeNodeElection) {
     ASSERT_TRUE(wait_for_leader())
         << "No leader elected within timeout";
 
+    ASSERT_TRUE(wait_for_followers());
     int leader = find_leader();
     EXPECT_GE(leader, 0);
     EXPECT_LE(leader, N - 1);
@@ -321,6 +348,7 @@ TEST_F(ClusterTest, ForwardSubmit) {
     }
 
     ASSERT_TRUE(wait_for_leader());
+    ASSERT_TRUE(wait_for_followers());
     int leader = find_leader();
     ASSERT_GE(leader, 0);
 
@@ -364,6 +392,7 @@ TEST_F(ClusterTest, LeadershipTransfer) {
     }
 
     ASSERT_TRUE(wait_for_leader());
+    ASSERT_TRUE(wait_for_followers());
     int leader = find_leader();
     ASSERT_GE(leader, 0);
 
