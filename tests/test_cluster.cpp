@@ -71,6 +71,9 @@ protected:
         for (int i = 0; i < N; i++) {
             servers_[i].reset();
         }
+        // Let the messages already sent be handled before finalizing: margo
+        // cannot free all its execution streams if a handler is still pending
+        yield_ms(500);
         for (int i = 0; i < N; i++) {
             engines_[i]->finalize();
             engines_[i].reset();
@@ -419,6 +422,60 @@ TEST_F(ClusterTest, LeadershipTransfer) {
 
     for (int i = 0; i < N; i++) {
         servers_[i]->shutdown();
+    }
+}
+
+TEST_F(ClusterTest, DestroyServerWithQueuedMessages) {
+    create_and_bootstrap();
+
+    // Recreate one server with an RPC pool that nothing executes for now, so
+    // that the handlers of the messages sent by its peers stay queued.
+    auto rpc_pool = tl::pool::create(tl::pool::access::mpmc);
+    const int victim = N - 1;
+    servers_[victim].reset();
+    servers_[victim] = std::make_unique<mraft::MochiRaftServer>(
+        *engines_[victim], abt_io_, static_cast<raft_id>(victim + 1),
+        engines_[victim]->get_handler_pool(), *rpc_pool, dirs_[victim],
+        fsms_[victim]);
+    // It would otherwise disrupt the others with elections, since it does not
+    // process their messages
+    servers_[victim]->set_isolation(mraft::IsolationMode::OUTBOUND);
+
+    for (int i = 0; i < N; i++) {
+        ASSERT_EQ(servers_[i]->start(), 0);
+    }
+    ASSERT_TRUE(wait_for_leader());
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (rpc_pool->total_size() == 0 &&
+           std::chrono::steady_clock::now() < deadline)
+        yield_ms(10);
+    ASSERT_GT(rpc_pool->total_size(), 0u);
+
+    // Destroy the server while its peers keep sending to it
+    servers_[victim].reset();
+
+    // Now run the handlers that were queued before the destruction
+    auto xstream = tl::xstream::create(tl::scheduler::predef::deflt, *rpc_pool);
+    yield_ms(200);
+    xstream->join();
+
+    // The remaining servers are still functional
+    ASSERT_TRUE(wait_for_leader());
+    int leader = find_leader();
+    std::atomic<int> callback_rv{-1};
+    const char* data = "after-destroy";
+    ASSERT_EQ(servers_[leader]->submit(
+        mraft::MochiRaftBuffer{data, strlen(data)}, true,
+        [&](int rv) { callback_rv.store(rv); }), 0);
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (callback_rv.load() == -1 &&
+           std::chrono::steady_clock::now() < deadline)
+        yield_ms(10);
+    EXPECT_EQ(callback_rv.load(), 0);
+
+    for (int i = 0; i < N; i++) {
+        if (servers_[i]) servers_[i]->shutdown();
     }
 }
 

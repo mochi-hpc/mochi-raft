@@ -475,7 +475,10 @@ public:
      * @brief Shut down the server.
      *
      * Stops the event loop and releases internal resources. Safe to call
-     * multiple times. Blocks until the event loop ULT has exited.
+     * multiple times. Blocks until the event loop ULT has exited and the RPC
+     * handlers running for this server have returned. Messages received
+     * afterwards are dropped, so it is safe to destroy the server while its
+     * peers are still sending to it.
      */
     void shutdown();
 
@@ -528,7 +531,7 @@ private:
     void on_forward_submit_received(std::vector<uint8_t> data,
                                     uint64_t corr_id,
                                     std::string caller_addr);
-    void on_forward_result_received(uint64_t corr_id, int rv);
+    std::function<void()> on_forward_result_received(uint64_t corr_id, int rv);
 
     // Iterator support — all accessed only from the event loop ULT except
     // push_to_iterators which is called from apply_committed_entries().
