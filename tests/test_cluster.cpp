@@ -4,6 +4,9 @@
 #include <filesystem>
 #include <atomic>
 #include <array>
+#include <mutex>
+#include <string>
+#include <vector>
 
 extern "C" {
 #include <raft.h>
@@ -28,14 +31,24 @@ static void yield_ms(int ms) {
 
 class NoOpFsm : public mraft::Fsm {
 public:
-    int apply(std::string_view) override {
+    int apply(std::string_view data) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            applied_.emplace_back(data);
+        }
         applied_count_.fetch_add(1);
         return 0;
     }
     int applied_count() const { return applied_count_.load(); }
+    std::vector<std::string> applied() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return applied_;
+    }
 
 private:
     std::atomic<int> applied_count_{0};
+    mutable std::mutex mutex_;
+    std::vector<std::string> applied_;
 };
 
 static constexpr int N = 3;
@@ -337,6 +350,58 @@ TEST_F(ClusterTest, IsolateLeaderNewElection) {
 
     EXPECT_EQ(servers_[old_leader]->state(), RAFT_FOLLOWER)
         << "Old leader did not rejoin as follower after deisolation";
+
+    for (int i = 0; i < N; i++) {
+        servers_[i]->shutdown();
+    }
+}
+
+TEST_F(ClusterTest, OldLeaderReplacesConflictingEntries) {
+    create_and_bootstrap();
+
+    for (int i = 0; i < N; i++) {
+        ASSERT_EQ(servers_[i]->start(), 0);
+    }
+
+    ASSERT_TRUE(wait_for_leader());
+    int old_leader = find_leader();
+    ASSERT_GE(old_leader, 0);
+
+    auto submit = [&](int server, const char* data) {
+        return servers_[server]->submit(
+            mraft::MochiRaftBuffer{data, strlen(data)}, false);
+    };
+
+    // These entries only reach the log of the isolated leader
+    servers_[old_leader]->set_isolation(mraft::IsolationMode::BOTH);
+    ASSERT_EQ(submit(old_leader, "stale-1"), 0);
+    ASSERT_EQ(submit(old_leader, "stale-2"), 0);
+
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(15);
+    int new_leader = -1;
+    while (new_leader < 0 && std::chrono::steady_clock::now() < deadline) {
+        for (int i = 0; i < N; i++) {
+            if (i != old_leader && servers_[i]->state() == RAFT_LEADER)
+                new_leader = i;
+        }
+        yield_ms(10);
+    }
+    ASSERT_GE(new_leader, 0);
+
+    ASSERT_EQ(submit(new_leader, "fresh-1"), 0);
+    ASSERT_EQ(submit(new_leader, "fresh-2"), 0);
+
+    servers_[old_leader]->set_isolation(mraft::IsolationMode::NONE);
+
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (fsms_[old_leader].applied_count() < 2 &&
+           std::chrono::steady_clock::now() < deadline) {
+        yield_ms(10);
+    }
+
+    EXPECT_EQ(fsms_[old_leader].applied(),
+              (std::vector<std::string>{"fresh-1", "fresh-2"}));
 
     for (int i = 0; i < N; i++) {
         servers_[i]->shutdown();

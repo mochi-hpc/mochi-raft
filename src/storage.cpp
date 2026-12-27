@@ -195,6 +195,7 @@ int Storage::scan_segments(std::vector<SegmentInfo>& segments) {
             seg.last_index = strtoull(name.substr(17, 16).c_str(), nullptr, 10);
             if (seg.first_index > 0 && seg.last_index >= seg.first_index) {
                 seg.path = dir_ + "/" + name;
+                seg.open_counter = NOT_OPEN;
                 segments.push_back(seg);
             }
         }
@@ -207,8 +208,10 @@ int Storage::scan_segments(std::vector<SegmentInfo>& segments) {
             seg.path = dir_ + "/" + name;
             seg.first_index = 0; // Will be determined during load
             seg.last_index = 0;
-            // Track the counter for naming new segments
-            if (counter >= open_counter_) {
+            seg.open_counter = counter;
+            // Track the counter for naming new segments. While a segment is
+            // open, open_counter_ must keep designating it.
+            if (open_fd_ < 0 && counter >= open_counter_) {
                 open_counter_ = counter + 1;
             }
             segments.push_back(seg);
@@ -216,10 +219,12 @@ int Storage::scan_segments(std::vector<SegmentInfo>& segments) {
     }
     closedir(d);
 
-    // Sort: closed segments by first_index, open segments at the end
+    // Sort: closed segments by first_index, open segments at the end, in the
+    // order in which they were created
     std::sort(segments.begin(), segments.end(),
               [](const SegmentInfo& a, const SegmentInfo& b) {
-                  if (a.first_index == 0 && b.first_index == 0) return false;
+                  if (a.first_index == 0 && b.first_index == 0)
+                      return a.open_counter < b.open_counter;
                   if (a.first_index == 0) return false; // open segments go last
                   if (b.first_index == 0) return true;
                   return a.first_index < b.first_index;
@@ -325,6 +330,12 @@ int Storage::append(raft_index first_index,
                     const struct raft_entry* entries, unsigned n) {
     if (n == 0) return 0;
 
+    // Entries at or after first_index conflict with the new ones: remove them
+    if (first_index > 0 && first_index < next_index_) {
+        int rv = truncate(first_index);
+        if (rv != 0) return rv;
+    }
+
     // Update next_index if needed (in case it wasn't set yet)
     if (first_index > 0) {
         next_index_ = first_index;
@@ -401,42 +412,73 @@ int Storage::truncate(raft_index from_index) {
     int rv = close_current_segment();
     if (rv != 0) return rv;
 
-    // Scan all segments (now all are closed)
+    // Open segments left over by previous runs may remain
     std::vector<SegmentInfo> segments;
     rv = scan_segments(segments);
     if (rv != 0) return rv;
 
+    // For each segment, find its first index (inferred as in load() for open
+    // segments), the index following it, and the size of the part to keep.
+    std::vector<off_t> keep_size(segments.size(), 0);
+    std::vector<raft_index> end_index(segments.size(), 0);
+    raft_index next = 1;
     for (auto& seg : segments) {
+        if (seg.first_index > 0) {
+            next = seg.first_index;
+            break;
+        }
+    }
+    for (size_t i = 0; i < segments.size(); i++) {
+        auto& seg = segments[i];
+        if (seg.first_index == 0) seg.first_index = next;
+
+        std::vector<struct raft_entry> seg_entries;
+        rv = load_segment(seg, seg_entries);
+        next = seg.first_index;
+        for (auto& e : seg_entries) {
+            if (next < from_index)
+                keep_size[i] += ENTRY_HEADER_SIZE + align8(e.buf.len);
+            next++;
+            if (e.buf.base) raft_free(e.buf.base);
+        }
+        if (rv != 0) return rv;
+        end_index[i] = next;
+    }
+
+    // Process the segments from the last one, so that an interruption never
+    // leaves a hole in the log.
+    for (size_t i = segments.size(); i-- > 0;) {
+        const auto& seg = segments[i];
         if (seg.first_index >= from_index) {
             // Entire segment is at or after truncation point — delete
-            unlink(seg.path.c_str());
-        } else if (seg.last_index >= from_index) {
-            // Segment partially overlaps — load, keep entries before from_index
-            std::vector<struct raft_entry> seg_entries;
-            rv = load_segment(seg, seg_entries);
-            if (rv != 0) return rv;
-
-            unlink(seg.path.c_str());
-
-            raft_index keep = from_index - seg.first_index;
-            if (keep > 0) {
-                next_index_ = seg.first_index;
-                rv = append(seg.first_index, seg_entries.data(),
-                            static_cast<unsigned>(keep));
-                if (rv != 0) {
-                    for (auto& e : seg_entries)
-                        if (e.buf.base) raft_free(e.buf.base);
-                    return rv;
-                }
-                close_current_segment();
-            }
-
-            for (auto& e : seg_entries) {
-                if (e.buf.base) raft_free(e.buf.base);
+            if (unlink(seg.path.c_str()) != 0) return RAFT_IOERR;
+        } else if (end_index[i] > from_index) {
+            // Segment partially overlaps — cut it in place
+            int fd = abt_io_open(abt_io_, seg.path.c_str(), O_WRONLY, 0);
+            if (fd < 0) return RAFT_IOERR;
+            rv = abt_io_ftruncate(abt_io_, fd, keep_size[i]);
+            if (rv == 0) rv = abt_io_fdatasync(abt_io_, fd);
+            abt_io_close(abt_io_, fd);
+            if (rv != 0) return RAFT_IOERR;
+            // The name of a closed segment holds its range
+            if (seg.open_counter == NOT_OPEN) {
+                std::string new_path =
+                    segment_path(seg.first_index, from_index - 1);
+                if (rename(seg.path.c_str(), new_path.c_str()) != 0)
+                    return RAFT_IOERR;
             }
         }
         // else: segment entirely before from_index — keep it
     }
+
+    // Drop the truncated entries from the in-memory cache
+    while (!entry_cache_.empty()
+           && cache_start_index_ + entry_cache_.size() > from_index) {
+        if (entry_cache_.back().buf.base)
+            raft_free(entry_cache_.back().buf.base);
+        entry_cache_.pop_back();
+    }
+    if (cache_start_index_ > from_index) cache_start_index_ = from_index;
 
     next_index_ = from_index;
     return 0;
