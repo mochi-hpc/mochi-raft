@@ -263,3 +263,84 @@ TEST_F(NetworkTest, SendTimeoutNow) {
     EXPECT_EQ(received_msg.timeout_now.last_log_index, 50u);
     EXPECT_EQ(received_msg.timeout_now.last_log_term, 6u);
 }
+
+TEST_F(NetworkTest, DestroyWaitsForRunningHandler) {
+    std::atomic<bool> entered{false};
+    std::atomic<bool> done{false};
+
+    net1_ = std::make_unique<mraft::Network>(
+        *engine1_, 0, 1, addr1_,
+        [](struct raft_message* msg) { delete msg; },
+        engine1_->get_handler_pool());
+
+    net2_ = std::make_unique<mraft::Network>(
+        *engine2_, 0, 2, addr2_,
+        [&](struct raft_message* msg) {
+            entered.store(true);
+            tl::thread::sleep(*engine2_, 500);
+            if (msg->server_address)
+                raft_free(const_cast<char*>(msg->server_address));
+            delete msg;
+            done.store(true);
+        },
+        engine2_->get_handler_pool());
+
+    struct raft_message msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.type = RAFT_TIMEOUT_NOW;
+    msg.server_id = 2;
+    msg.server_address = addr2_.c_str();
+
+    net1_->send(&msg, 1);
+
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(5);
+    while (!entered.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_TRUE(entered.load());
+
+    net2_.reset();
+    EXPECT_TRUE(done.load());
+}
+
+TEST_F(NetworkTest, RecreateWithProviderIds) {
+    std::atomic<int> received{0};
+    auto on_receive = [&](struct raft_message* msg) {
+        if (msg->server_address)
+            raft_free(const_cast<char*>(msg->server_address));
+        delete msg;
+        received += 1;
+    };
+    auto make = [&](tl::engine& engine, uint16_t provider_id, raft_id id,
+                    const std::string& addr) {
+        return std::make_unique<mraft::Network>(
+            engine, provider_id, id, addr, on_receive,
+            engine.get_handler_pool());
+    };
+
+    struct raft_message msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.type = RAFT_TIMEOUT_NOW;
+    msg.server_id = 2;
+    msg.server_address = addr2_.c_str();
+
+    // provider ID 0 last: it shares its RPC IDs with the client registrations
+    for (uint16_t provider_id : {3, 0}) {
+        net1_ = make(*engine1_, provider_id, 1, addr1_);
+        for (int i = 0; i < 2; i++) {
+            net2_.reset();
+            net2_ = make(*engine2_, provider_id, 2, addr2_);
+            int expected = received.load() + 1;
+            net1_->send(&msg, 1);
+            auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::seconds(5);
+            while (received.load() < expected &&
+                   std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            ASSERT_EQ(received.load(), expected)
+                << "provider ID " << provider_id << ", instance " << i;
+        }
+        net1_.reset();
+        net2_.reset();
+    }
+}

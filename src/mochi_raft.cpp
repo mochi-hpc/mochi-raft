@@ -42,12 +42,15 @@ MochiRaftServer::MochiRaftServer(tl::engine& engine,
                                        std::move(caller));
         });
     network_->set_forward_result_cb([this](uint64_t corr_id, int rv) {
-        on_forward_result_received(corr_id, rv);
+        return on_forward_result_received(corr_id, rv);
     });
 }
 
 MochiRaftServer::~MochiRaftServer() {
     shutdown();
+    // RPC handlers use this object and its queue: wait for them before the
+    // members get destroyed (shutdown() does nothing if never started).
+    network_->close();
 }
 
 int MochiRaftServer::bootstrap(
@@ -75,6 +78,8 @@ int MochiRaftServer::bootstrap(
 int MochiRaftServer::start() {
     int rv = storage_->init();
     if (rv != 0) return rv;
+
+    network_->open(); // in case shutdown() was called before
 
     // Load persistent state
     raft_term term;
@@ -159,6 +164,9 @@ void MochiRaftServer::shutdown() {
 
     loop_thread_->join();
     loop_thread_ = tl::managed<tl::thread>();
+
+    // Stop receiving, and wait for the RPC handlers that may be using raft_.
+    network_->close();
 
     // Wake up any iterators that are blocked waiting for new commits.
     for (auto& impl : active_iterators_)
@@ -604,7 +612,8 @@ void MochiRaftServer::on_forward_submit_received(
         network_->send_forward_result(caller_addr, corr_id, rv);
 }
 
-void MochiRaftServer::on_forward_result_received(uint64_t corr_id, int rv) {
+std::function<void()>
+MochiRaftServer::on_forward_result_received(uint64_t corr_id, int rv) {
     std::function<void(int)> cb;
     {
         std::lock_guard<std::mutex> lock(forward_mutex_);
@@ -614,7 +623,8 @@ void MochiRaftServer::on_forward_result_received(uint64_t corr_id, int rv) {
             forward_pending_.erase(it);
         }
     }
-    if (cb) cb(rv);
+    if (!cb) return {};
+    return [cb = std::move(cb), rv]() { cb(rv); };
 }
 
 LogIterator MochiRaftServer::entries(raft_index from, raft_index to,

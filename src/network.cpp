@@ -2,8 +2,144 @@
 #include <thallium/provider_handle.hpp>
 #include <chrono>
 #include <cstdio>
+#include <map>
 
 namespace mraft {
+
+// The RPCs are registered once per engine and provider ID, and stay registered
+// until the engine is finalized. Deregistering them when a Network is destroyed
+// is not safe while peers are still sending: a handler ULT that was already
+// queued would not find its RPC anymore (which aborts the process), and nothing
+// tells how many such ULTs exist. Instead, handlers find the current Network,
+// if any, through the Dispatcher, which counts them so that close() can wait.
+struct Network::Dispatcher {
+
+    tl::mutex              mutex;
+    tl::condition_variable cv;
+    Network*               target    = nullptr;
+    bool                   finalized = false;
+
+    // Only the IDs: a tl::remote_procedure holds a reference to the margo
+    // instance, which must not be kept alive by its own RPC data.
+    hg_id_t message        = 0;
+    hg_id_t message_rdma   = 0;
+    hg_id_t forward_submit = 0;
+    hg_id_t forward_result = 0;
+
+    // Call f on the current Network. Returns false if there is none.
+    template <typename F> bool dispatch(F&& f) {
+        Network* network;
+        {
+            std::unique_lock<tl::mutex> lock(mutex);
+            network = target;
+            if (!network) return false;
+            network->active_handlers_ += 1;
+        }
+        struct Release {
+            Dispatcher& d;
+            Network&    n;
+            ~Release() {
+                std::unique_lock<tl::mutex> lock(d.mutex);
+                if (--n.active_handlers_ == 0) d.cv.notify_all();
+            }
+        } release{*this, *network};
+        f(*network);
+        return true;
+    }
+
+    void set_pool(tl::engine engine, ABT_pool pool) {
+        auto mid = engine.get_margo_instance();
+        for (auto id : {message, message_rdma,
+                        forward_submit, forward_result}) {
+            ABT_pool current = ABT_POOL_NULL;
+            margo_rpc_get_pool(mid, id, &current);
+            if (current != pool) margo_rpc_set_pool(mid, id, pool);
+        }
+    }
+
+    static std::shared_ptr<Dispatcher> get(tl::engine& engine,
+                                           uint16_t provider_id,
+                                           const tl::pool& pool) {
+        using key_t = std::pair<margo_instance_id, uint16_t>;
+        static ABT_mutex_memory registry_mtx = ABT_MUTEX_INITIALIZER;
+        struct Guard {
+            Guard() {
+                ABT_mutex_lock(ABT_MUTEX_MEMORY_GET_HANDLE(&registry_mtx));
+            }
+            ~Guard() {
+                ABT_mutex_unlock(ABT_MUTEX_MEMORY_GET_HANDLE(&registry_mtx));
+            }
+        };
+        // never destroyed: it may outlive Argobots if an engine is not finalized
+        static auto& registry =
+            *new std::map<key_t, std::shared_ptr<Dispatcher>>;
+
+        auto key = key_t{engine.get_margo_instance(), provider_id};
+        Guard guard;
+        auto it = registry.find(key);
+        if (it != registry.end()) return it->second;
+
+        auto d = std::make_shared<Dispatcher>();
+
+        std::function<void(const tl::request&, MessageData&)> on_message =
+            [d](const tl::request&, MessageData& data) {
+                d->dispatch([&](Network& n) { n.on_message_rpc(data); });
+            };
+        d->message = engine.define("mochi_raft_message", on_message,
+                                   provider_id, pool)
+                         .disable_response()
+                         .id();
+
+        std::function<void(const tl::request&, RdmaAppendEntriesArgs&,
+                           tl::bulk&)> on_message_rdma =
+            [d](const tl::request& req, RdmaAppendEntriesArgs& args,
+                tl::bulk& bulk) {
+                if (!d->dispatch([&](Network& n) {
+                        n.on_message_rdma_rpc(req, args, bulk);
+                    }))
+                    req.respond(false);
+            };
+        d->message_rdma = engine.define("mochi_raft_message_rdma",
+                                        on_message_rdma, provider_id, pool)
+                              .id();
+
+        std::function<void(const tl::request&, ForwardSubmitArgs&)>
+            on_forward_submit =
+            [d](const tl::request&, ForwardSubmitArgs& args) {
+                d->dispatch([&](Network& n) { n.on_forward_submit_rpc(args); });
+            };
+        d->forward_submit = engine.define("mochi_raft_forward_submit",
+                                          on_forward_submit, provider_id, pool)
+                                .disable_response()
+                                .id();
+
+        std::function<void(const tl::request&, ForwardResultArgs&)>
+            on_forward_result =
+            [d](const tl::request&, ForwardResultArgs& args) {
+                std::function<void()> completion;
+                d->dispatch([&](Network& n) {
+                    completion = n.on_forward_result_rpc(args);
+                });
+                if (completion) completion();
+            };
+        d->forward_result = engine.define("mochi_raft_forward_result",
+                                          on_forward_result, provider_id, pool)
+                                .disable_response()
+                                .id();
+
+        engine.push_finalize_callback(d.get(), [key, d = d.get()]() {
+            Guard guard;
+            {
+                std::unique_lock<tl::mutex> lock(d->mutex);
+                d->finalized = true;
+            }
+            registry.erase(key);
+        });
+
+        registry.emplace(key, d);
+        return d;
+    }
+};
 
 Network::Network(tl::engine& engine, uint16_t provider_id,
                  raft_id local_id, const std::string& local_address,
@@ -12,16 +148,41 @@ Network::Network(tl::engine& engine, uint16_t provider_id,
     , local_id_(local_id)
     , local_address_(local_address)
     , on_receive_(std::move(on_receive))
-    , rpc_(define("mochi_raft_message", &Network::on_message_rpc, rpc_pool))
-    , rpc_rdma_(define("mochi_raft_message_rdma", &Network::on_message_rdma_rpc, rpc_pool))
-    , rpc_forward_submit_(define("mochi_raft_forward_submit",
-                                 &Network::on_forward_submit_rpc, rpc_pool))
-    , rpc_forward_result_(define("mochi_raft_forward_result",
-                                 &Network::on_forward_result_rpc, rpc_pool))
+    , dispatcher_(Dispatcher::get(engine, provider_id, rpc_pool))
+    , rpc_pool_(std::move(rpc_pool))
+    // client side of the RPCs: the provider ID is added when calling them
+    , rpc_(engine.define("mochi_raft_message").disable_response())
+    , rpc_rdma_(engine.define("mochi_raft_message_rdma"))
+    , rpc_forward_submit_(
+          engine.define("mochi_raft_forward_submit").disable_response())
+    , rpc_forward_result_(
+          engine.define("mochi_raft_forward_result").disable_response())
 {
+    open();
 }
 
-Network::~Network() = default;
+Network::~Network() {
+    close();
+}
+
+void Network::open() {
+    std::unique_lock<tl::mutex> lock(dispatcher_->mutex);
+    if (dispatcher_->finalized) return;
+    // ABT_POOL_NULL designates the engine's handler pool
+    dispatcher_->set_pool(get_engine(), rpc_pool_.native_handle());
+    dispatcher_->target = this;
+}
+
+void Network::close() {
+    std::unique_lock<tl::mutex> lock(dispatcher_->mutex);
+    if (dispatcher_->target == this) {
+        dispatcher_->target = nullptr;
+        // the caller may now free its pool: stop creating handler ULTs in it
+        if (!dispatcher_->finalized)
+            dispatcher_->set_pool(get_engine(), ABT_POOL_NULL);
+    }
+    while (active_handlers_ != 0) dispatcher_->cv.wait(lock);
+}
 
 void Network::set_isolation(IsolationMode mode) {
     isolation_.store(static_cast<uint8_t>(mode));
@@ -256,9 +417,9 @@ void Network::on_forward_submit_rpc(ForwardSubmitArgs& args) {
                            std::move(args.caller_address));
 }
 
-void Network::on_forward_result_rpc(ForwardResultArgs& args) {
-    if (forward_result_cb_)
-        forward_result_cb_(args.corr_id, static_cast<int>(args.rv));
+std::function<void()> Network::on_forward_result_rpc(ForwardResultArgs& args) {
+    if (!forward_result_cb_) return {};
+    return forward_result_cb_(args.corr_id, static_cast<int>(args.rv));
 }
 
 void Network::send_forward_submit(const std::string& dest,
