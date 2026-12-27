@@ -308,13 +308,16 @@ public:
      * If on_applied is provided, it is called exactly once:
      * - with 0 when the entry has been applied to the FSM, or
      * - with RAFT_NOTLEADER if the entry was rolled back due to a leadership
-     *   change before it could be committed.
+     *   change before it could be committed, or
+     * - with RAFT_IOERR if this server could not write to its storage (the
+     *   entry may still get committed by the other servers).
      *
      * The callback is invoked from the event loop ULT, not the caller's thread.
      *
      * @param buf        The entry payload.
      * @param on_applied Optional completion callback.
-     * @return 0 on success, RAFT_NOTLEADER if this node is not the leader.
+     * @return 0 on success, RAFT_NOTLEADER if this node is not the leader,
+     *         RAFT_IOERR if it stopped after a storage failure.
      */
     int submit(MochiRaftBuffer&& buf,
                bool forward = true,
@@ -328,7 +331,9 @@ public:
 
     /**
      * @brief Get the current Raft state.
-     * @return One of RAFT_FOLLOWER, RAFT_CANDIDATE, or RAFT_LEADER.
+     * @return One of RAFT_FOLLOWER, RAFT_CANDIDATE, or RAFT_LEADER, or
+     *         RAFT_UNAVAILABLE if the server could not write to its storage.
+     *         It then stops taking part in the cluster until it is restarted.
      * @note Not thread-safe; intended for polling from outside the event loop.
      */
     unsigned short state() const;

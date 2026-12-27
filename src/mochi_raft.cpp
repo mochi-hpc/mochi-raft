@@ -4,6 +4,7 @@
 #include "log_iterator_impl.hpp"
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 
 namespace mraft {
@@ -203,6 +204,16 @@ void MochiRaftServer::event_loop() {
             continue;
         }
 
+        // After a storage failure, raft_ is not stepped anymore: messages are
+        // dropped and submissions fail.
+        if (storage_->failed()) {
+            if (owned && owned->event.type == RAFT_SUBMIT) {
+                raft_free(owned->submit_entry->buf.base);
+                if (owned->on_applied) owned->on_applied(RAFT_IOERR);
+            }
+            continue;
+        }
+
         struct raft_event event;
         if (owned) {
             event = owned->event;
@@ -246,18 +257,31 @@ void MochiRaftServer::event_loop() {
 }
 
 void MochiRaftServer::handle_update(struct raft_update& update) {
+    // Nothing may be sent, acknowledged or applied if it could not be persisted
+    auto fail = [this](const char* what) {
+        fprintf(stderr, "[mochi-raft] server %llu: could not persist %s, "
+                        "the server stops taking part in the cluster\n",
+                static_cast<unsigned long long>(id_), what);
+        storage_->set_failed();
+        for (auto& p : pending_callbacks_) p.second.fn(RAFT_IOERR);
+        pending_callbacks_.clear();
+    };
+
     // 1. Persist term and vote BEFORE sending any messages (Raft safety)
     if (update.flags & RAFT_UPDATE_CURRENT_TERM) {
-        storage_->set_term(raft_current_term(&raft_));
+        if (storage_->set_term(raft_current_term(&raft_)) != 0)
+            return fail("the term");
     }
     if (update.flags & RAFT_UPDATE_VOTED_FOR) {
-        storage_->set_vote(raft_voted_for(&raft_));
+        if (storage_->set_vote(raft_voted_for(&raft_)) != 0)
+            return fail("the vote");
     }
 
     // 2. Persist entries
     if (update.flags & RAFT_UPDATE_ENTRIES) {
-        storage_->append(update.entries.index, update.entries.batch,
-                         update.entries.n);
+        if (storage_->append(update.entries.index, update.entries.batch,
+                             update.entries.n) != 0)
+            return fail("log entries");
 
         // Notify raft that entries are persisted
         struct raft_event persisted;
@@ -272,6 +296,7 @@ void MochiRaftServer::handle_update(struct raft_update& update) {
         int rv = raft_step(&raft_, &persisted, &update2);
         if (rv == 0) {
             handle_update(update2);
+            if (storage_->failed()) return;
         }
     }
 
@@ -472,6 +497,8 @@ void MochiRaftServer::set_snapshot_trailing(unsigned n) {
 int MochiRaftServer::submit(MochiRaftBuffer&& buf,
                              bool forward,
                              std::function<void(int)> on_applied) {
+    if (storage_->failed()) return RAFT_IOERR;
+
     bool is_leader =
         (raft_state(const_cast<struct raft*>(&raft_)) == RAFT_LEADER);
 
@@ -535,6 +562,7 @@ raft_id MochiRaftServer::id() const {
 }
 
 unsigned short MochiRaftServer::state() const {
+    if (storage_->failed()) return RAFT_UNAVAILABLE;
     return static_cast<unsigned short>(
         raft_state(const_cast<struct raft*>(&raft_)));
 }
@@ -564,6 +592,7 @@ std::vector<std::pair<raft_id, std::string>> MochiRaftServer::members() const {
 std::pair<raft_id, std::string> MochiRaftServer::leader() const {
     raft_id id = 0;
     const char* address = nullptr;
+    if (storage_->failed()) return {0, ""};
     raft_leader(const_cast<struct raft*>(&raft_), &id, &address);
     return {id, address ? address : ""};
 }

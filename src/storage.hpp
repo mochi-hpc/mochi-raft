@@ -4,6 +4,7 @@ extern "C" {
 #include <raft.h>
 }
 #include <abt-io.h>
+#include <atomic>
 #include <string>
 #include <cstdint>
 #include <vector>
@@ -17,6 +18,11 @@ public:
 
     // Initialize storage (verify/create directory)
     int init();
+
+    // Set once something could not be persisted: the server must then stop
+    // taking part in the cluster. Cleared by load().
+    void set_failed() { failed_.store(true); }
+    bool failed() const { return failed_.load(); }
 
     // Synchronous metadata persistence (must complete before sending messages)
     int set_term(raft_term term);
@@ -109,6 +115,7 @@ private:
     abt_io_instance_id abt_io_;
     std::string dir_;
     Metadata metadata_;
+    std::atomic<bool> failed_{false};
 
     // In-memory entry cache for filling AppendEntries messages
     std::vector<struct raft_entry> entry_cache_;
