@@ -306,11 +306,9 @@ static std::string entry_data(const struct raft_entry& e) {
     return {static_cast<const char*>(e.buf.base), e.buf.len};
 }
 
-// Load the log found in dir with a new instance and return the entries' data
-static std::vector<std::string> reload(abt_io_instance_id abt_io,
-                                       const std::string& dir,
-                                       raft_index* start_index) {
-    mraft::Storage storage(abt_io, dir);
+// Load the log from disk and return the entries' data
+static std::vector<std::string> load_log(mraft::Storage& storage,
+                                         raft_index* start_index) {
     raft_term term;
     raft_id voted_for;
     struct raft_entry* loaded = nullptr;
@@ -323,6 +321,14 @@ static std::vector<std::string> reload(abt_io_instance_id abt_io,
     }
     free_entries(loaded, n_loaded);
     return result;
+}
+
+// Load the log found in dir with a new instance and return the entries' data
+static std::vector<std::string> reload(abt_io_instance_id abt_io,
+                                       const std::string& dir,
+                                       raft_index* start_index) {
+    mraft::Storage storage(abt_io, dir);
+    return load_log(storage, start_index);
 }
 
 TEST_F(StorageTest, AppendOverConflictingSuffix) {
@@ -396,6 +402,83 @@ TEST_F(StorageTest, AppendOverConflictingSuffixAfterDiscard) {
     auto log = reload(abt_io_, test_dir_, &start_index);
     EXPECT_EQ(start_index, 3u);
     EXPECT_EQ(log, (std::vector<std::string>{"old-0", "new-0"}));
+}
+
+// Check that every entry loaded from disk is at the index it was appended at,
+// given that the entry at index i has the content "e<i>"
+static void expect_indices(abt_io_instance_id abt_io, const std::string& dir,
+                           raft_index last) {
+    raft_index start_index = 0;
+    auto log = reload(abt_io, dir, &start_index);
+    ASSERT_EQ(start_index + log.size() - 1, last);
+    for (size_t i = 0; i < log.size(); i++) {
+        EXPECT_EQ(log[i].substr(0, log[i].find(':')),
+                  "e" + std::to_string(start_index + i));
+    }
+}
+
+static int append_at(mraft::Storage& storage, raft_index index,
+                     size_t padding = 0) {
+    auto e = make_entry(1, "e" + std::to_string(index) + ":"
+                            + std::string(padding, 'x'));
+    int rv = storage.append(index, &e, 1);
+    raft_free(e.buf.base);
+    return rv;
+}
+
+TEST_F(StorageTest, IndicesAfterDiscardingClosedSegments) {
+    // As in bootstrap(), entry 1 is in a closed segment
+    {
+        mraft::Storage storage(abt_io_, test_dir_);
+        ASSERT_EQ(storage.init(), 0);
+        struct raft_configuration conf;
+        raft_configuration_init(&conf);
+        ASSERT_EQ(raft_configuration_add(&conf, 1, "addr1", RAFT_VOTER), 0);
+        ASSERT_EQ(storage.bootstrap(&conf), 0);
+        raft_configuration_close(&conf);
+        for (raft_index i = 2; i <= 10; i++)
+            ASSERT_EQ(append_at(storage, i), 0);
+        ASSERT_EQ(storage.discard_before(8), 0);
+    }
+    // Entries 8 to 10 must still be there, at the same indices
+    raft_index start_index = 0;
+    auto log = reload(abt_io_, test_dir_, &start_index);
+    ASSERT_GE(log.size(), 3u);
+    EXPECT_EQ(start_index + log.size() - 1, 10u);
+    EXPECT_EQ(log.back(), "e10:");
+}
+
+TEST_F(StorageTest, IndicesAfterDiscardingEverything) {
+    {
+        mraft::Storage storage(abt_io_, test_dir_);
+        ASSERT_EQ(storage.init(), 0);
+        for (raft_index i = 1; i <= 3; i++)
+            ASSERT_EQ(append_at(storage, i), 0);
+        // As after a snapshot with no trailing entries
+        ASSERT_EQ(storage.discard_before(4), 0);
+        ASSERT_EQ(append_at(storage, 4), 0);
+        ASSERT_EQ(storage.discard_before(5), 0);
+        ASSERT_EQ(append_at(storage, 5), 0);
+    }
+    expect_indices(abt_io_, test_dir_, 5);
+}
+
+TEST_F(StorageTest, SegmentClosedAfterRestartIsLoadedInOrder) {
+    {
+        mraft::Storage storage(abt_io_, test_dir_);
+        ASSERT_EQ(storage.init(), 0);
+        for (raft_index i = 1; i <= 3; i++)
+            ASSERT_EQ(append_at(storage, i), 0);
+    }
+    {
+        mraft::Storage storage(abt_io_, test_dir_);
+        ASSERT_EQ(storage.init(), 0);
+        raft_index start_index = 0;
+        load_log(storage, &start_index);
+        // Large enough to have its segment closed right away
+        ASSERT_EQ(append_at(storage, 4, 9 * 1024 * 1024), 0);
+    }
+    expect_indices(abt_io_, test_dir_, 4);
 }
 
 TEST_F(StorageTest, Bootstrap) {

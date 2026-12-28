@@ -65,7 +65,8 @@ public:
     int snapshot_get(struct raft_snapshot_metadata& meta, std::string& data);
 
     // Remove in-memory cache entries and closed segment files whose
-    // last_index is strictly less than from_index.
+    // last_index is strictly less than from_index. The current segment is
+    // closed, and the newest closed segment is always kept.
     int discard_before(raft_index from_index);
 
 private:

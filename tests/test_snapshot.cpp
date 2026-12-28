@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <sys/stat.h>
 
 extern "C" {
@@ -155,6 +156,51 @@ TEST_F(SnapshotTest, RestoreFromSnapshot) {
 
     // The snapshot should have been loaded and restore() called.
     EXPECT_EQ(fsm2.count(), 10);
+
+    server_->shutdown();
+}
+
+// ── Log entries keep their index across a restart after compaction ───────────
+
+TEST_F(SnapshotTest, IndicesPreservedByRestartAfterCompaction) {
+    // Return the payload of each command from the first index in the log to last
+    auto read_log = [&](raft_index last) {
+        std::map<raft_index, std::string> log;
+        auto it = server_->entries(server_->log_start_index(), last);
+        while (it.advance())
+            log[it.current().index] = it.current().data;
+        return log;
+    };
+
+    std::map<raft_index, std::string> before;
+    raft_index last = 0;
+    {
+        CountingFsm fsm;
+        auto pool = engine_->get_handler_pool();
+        server_ = std::make_unique<mraft::MochiRaftServer>(
+            *engine_, abt_io_, 1, pool, pool, test_dir_, fsm);
+        server_->set_snapshot_threshold(5);
+        server_->set_snapshot_trailing(2);
+        ASSERT_EQ(server_->bootstrap({{1, address_}}), 0);
+        ASSERT_EQ(server_->start(), 0);
+        while (server_->state() != RAFT_LEADER)
+            yield_ms(10);
+        submit_entries(12);
+        yield_ms(200);
+        last   = server_->commit_index();
+        before = read_log(last);
+        server_->shutdown();
+    }
+    ASSERT_FALSE(before.empty());
+
+    server_.reset();
+    CountingFsm fsm2;
+    start_server(fsm2, /*threshold=*/5, /*do_bootstrap=*/false);
+    yield_ms(200);
+    ASSERT_GE(server_->commit_index(), last); // read_log() would block
+    auto after = read_log(last);
+    for (auto& [index, value] : before)
+        EXPECT_EQ(after[index], value) << "at index " << index;
 
     server_->shutdown();
 }

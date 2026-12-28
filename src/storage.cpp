@@ -491,6 +491,10 @@ int Storage::load(raft_term* term, raft_id* voted_for,
     int rv = load_metadata(term, voted_for);
     if (rv != 0) return rv;
 
+    // A segment still open from a previous start() is closed like the others
+    rv = close_current_segment();
+    if (rv != 0) return rv;
+
     // Scan and load segments
     std::vector<SegmentInfo> segments;
     rv = scan_segments(segments);
@@ -527,6 +531,24 @@ int Storage::load(raft_term* term, raft_id* voted_for,
         current_index = seg.first_index + seg_entries.size();
         all_entries.insert(all_entries.end(),
                           seg_entries.begin(), seg_entries.end());
+
+        // The first index of an open segment is only known from the segments
+        // before it: close the ones left over by previous runs, so that their
+        // name records it.
+        if (seg.open_counter != NOT_OPEN) {
+            if (seg_entries.empty()) {
+                rv = unlink(seg.path.c_str());
+            } else {
+                std::string new_path =
+                    segment_path(seg.first_index, current_index - 1);
+                rv = rename(seg.path.c_str(), new_path.c_str());
+            }
+            if (rv != 0) {
+                for (auto& e : all_entries)
+                    if (e.buf.base) raft_free(e.buf.base);
+                return RAFT_IOERR;
+            }
+        }
     }
 
     // Set outputs
@@ -749,10 +771,17 @@ int Storage::discard_before(raft_index from_index)
         cache_start_index_++;
     }
 
-    // Delete closed segment files whose last_index < from_index.
+    // The first index of an open segment is only known from the segments
+    // before it: close the current one, so that its name records it.
+    int rv = close_current_segment();
+    if (rv != 0) return rv;
+
+    // Delete closed segment files whose last_index < from_index, except the
+    // newest one: the next open segment follows it.
     std::vector<SegmentInfo> segments;
     scan_segments(segments);
-    for (const auto& seg : segments) {
+    for (size_t i = 0; i + 1 < segments.size(); i++) {
+        const auto& seg = segments[i];
         if (seg.first_index == 0) continue;         // open segment — leave it
         if (seg.last_index < from_index) {
             abt_io_unlink(abt_io_, seg.path.c_str());
