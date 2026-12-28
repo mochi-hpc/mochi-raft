@@ -4,6 +4,8 @@
 #include <thread>
 #include <filesystem>
 #include <atomic>
+#include <csignal>
+#include <sys/resource.h>
 
 extern "C" {
 #include <raft.h>
@@ -166,6 +168,83 @@ TEST_F(SingleNodeTest, SubmitWithCallback) {
         yield_ms(10);
 
     EXPECT_EQ(callback_rv.load(), 0);
+    server_->shutdown();
+}
+
+// Make writes beyond the given size fail, as a full disk would
+class FileSizeLimit {
+public:
+    explicit FileSizeLimit(rlim_t size) {
+        signal(SIGXFSZ, SIG_IGN);
+        getrlimit(RLIMIT_FSIZE, &previous_);
+        struct rlimit limit = {size, previous_.rlim_max};
+        setrlimit(RLIMIT_FSIZE, &limit);
+    }
+    ~FileSizeLimit() { setrlimit(RLIMIT_FSIZE, &previous_); }
+
+private:
+    struct rlimit previous_;
+};
+
+TEST_F(SingleNodeTest, FailureToPersistEntryStopsServer) {
+    auto pool = engine_->get_handler_pool();
+    server_ = std::make_unique<mraft::MochiRaftServer>(
+        *engine_, abt_io_, 1, pool, pool, test_dir_, fsm_);
+
+    ASSERT_EQ(server_->bootstrap({{1, address_}}), 0);
+    ASSERT_EQ(server_->start(), 0);
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(5);
+    while (server_->state() != RAFT_LEADER &&
+           std::chrono::steady_clock::now() < deadline) {
+        yield_ms(10);
+    }
+    ASSERT_EQ(server_->state(), RAFT_LEADER);
+    yield_ms(100);
+    raft_index commit = server_->commit_index();
+
+    std::atomic<int> lost{-1}, next{-1};
+    {
+        FileSizeLimit limit(4096);
+        std::string big(8192, 'x');
+        ASSERT_EQ(server_->submit(mraft::MochiRaftBuffer{big}, true,
+                                  [&](int rv) { lost = rv; }), 0);
+        yield_ms(200);
+    }
+    // Writing works again, but the log misses an entry
+    int rv = server_->submit(mraft::MochiRaftBuffer{"small", 5}, true,
+                             [&](int r) { next = r; });
+    yield_ms(200);
+
+    EXPECT_EQ(lost.load(), RAFT_IOERR);
+    EXPECT_EQ(rv, RAFT_IOERR);
+    EXPECT_EQ(next.load(), -1);
+    EXPECT_EQ(fsm_.applied_count(), 0);
+    EXPECT_EQ(server_->commit_index(), commit);
+    EXPECT_EQ(server_->state(), RAFT_UNAVAILABLE);
+    server_->shutdown();
+}
+
+TEST_F(SingleNodeTest, FailureToPersistTermStopsServer) {
+    auto pool = engine_->get_handler_pool();
+    server_ = std::make_unique<mraft::MochiRaftServer>(
+        *engine_, abt_io_, 1, pool, pool, test_dir_, fsm_);
+    // The second server does not exist, so the first one keeps starting
+    // elections, each in a new term
+    ASSERT_EQ(server_->bootstrap({{1, address_}, {2, "na+sm://1-1"}}), 0);
+    ASSERT_EQ(server_->start(), 0);
+
+    unsigned short state = RAFT_FOLLOWER;
+    {
+        FileSizeLimit limit(0);
+        auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(10);
+        while ((state = server_->state()) != RAFT_UNAVAILABLE &&
+               std::chrono::steady_clock::now() < deadline) {
+            yield_ms(10);
+        }
+    }
+    EXPECT_EQ(state, RAFT_UNAVAILABLE);
     server_->shutdown();
 }
 

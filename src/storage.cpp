@@ -385,8 +385,8 @@ int Storage::append(raft_index first_index,
     }
 
     // Sync the data
-    if (open_fd_ >= 0) {
-        abt_io_fdatasync(abt_io_, open_fd_);
+    if (open_fd_ >= 0 && abt_io_fdatasync(abt_io_, open_fd_) != 0) {
+        return RAFT_IOERR;
     }
 
     // Add to in-memory cache
@@ -487,6 +487,8 @@ int Storage::truncate(raft_index from_index) {
 int Storage::load(raft_term* term, raft_id* voted_for,
                   raft_index* start_index,
                   struct raft_entry** entries, size_t* n_entries) {
+    failed_.store(false);
+
     // Load metadata
     int rv = load_metadata(term, voted_for);
     if (rv != 0) return rv;
