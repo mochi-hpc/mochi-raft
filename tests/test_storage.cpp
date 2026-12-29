@@ -481,6 +481,52 @@ TEST_F(StorageTest, SegmentClosedAfterRestartIsLoadedInOrder) {
     expect_indices(abt_io_, test_dir_, 4);
 }
 
+TEST_F(StorageTest, IndicesAfterTruncatingEverySegment) {
+    {
+        mraft::Storage storage(abt_io_, test_dir_);
+        ASSERT_EQ(storage.init(), 0);
+        // Closes a segment right after entry 3, as a snapshot at 3 would
+        ASSERT_EQ(append_at(storage, 1), 0);
+        ASSERT_EQ(append_at(storage, 2), 0);
+        ASSERT_EQ(append_at(storage, 3, 9 * 1024 * 1024), 0);
+        ASSERT_EQ(append_at(storage, 4), 0);
+        ASSERT_EQ(storage.discard_before(4), 0);
+        // A conflicting entry 4 removes the only remaining segment
+        ASSERT_EQ(append_at(storage, 4), 0);
+    }
+    // Only meaningful with the snapshot at 3 that goes with the above
+    struct raft_configuration conf;
+    raft_configuration_init(&conf);
+    mraft::Storage storage(abt_io_, test_dir_);
+    ASSERT_EQ(storage.snapshot_put(3, 1, 0, conf, "", 0), 0);
+    raft_configuration_close(&conf);
+    expect_indices(abt_io_, test_dir_, 4);
+}
+
+TEST_F(StorageTest, LogReplacedBySnapshotOnLoad) {
+    struct raft_configuration conf;
+    raft_configuration_init(&conf);
+    {
+        mraft::Storage storage(abt_io_, test_dir_);
+        ASSERT_EQ(storage.init(), 0);
+        for (raft_index i = 1; i <= 3; i++)
+            ASSERT_EQ(append_at(storage, i), 0);
+        // Snapshot received from a leader, stopped before discarding the log
+        ASSERT_EQ(storage.snapshot_put(10, 1, 0, conf, "", 0), 0);
+    }
+    raft_configuration_close(&conf);
+    {
+        mraft::Storage storage(abt_io_, test_dir_);
+        ASSERT_EQ(storage.init(), 0);
+        raft_index start_index = 0;
+        EXPECT_TRUE(load_log(storage, &start_index).empty());
+        EXPECT_EQ(start_index, 11u);
+        ASSERT_EQ(append_at(storage, 11), 0);
+        ASSERT_EQ(append_at(storage, 12), 0);
+    }
+    expect_indices(abt_io_, test_dir_, 12);
+}
+
 TEST_F(StorageTest, Bootstrap) {
     mraft::Storage storage(abt_io_, test_dir_);
     ASSERT_EQ(storage.init(), 0);

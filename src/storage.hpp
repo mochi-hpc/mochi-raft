@@ -46,6 +46,10 @@ public:
     // Truncate log from the given index onwards (inclusive).
     int truncate(raft_index from_index);
 
+    // Discard the whole log, which a snapshot replaces: the next entry appended
+    // is at next_index.
+    int reset(raft_index next_index);
+
     // Get entries from the in-memory cache for AppendEntries messages.
     // Returns pointers into the cache; caller must NOT free them.
     // Returns 0 on success, or an error if entries are not in cache.
@@ -110,6 +114,7 @@ private:
     int close_current_segment();
     std::string segment_path(raft_index first, raft_index last);
     std::string open_segment_path(uint64_t counter);
+    std::string current_segment_path();
 
     static size_t align8(size_t n) { return (n + 7) & ~size_t(7); }
 
@@ -129,6 +134,9 @@ private:
     raft_index open_first_ = 0;   // First index in current open segment
     raft_index open_last_ = 0;    // Last index in current open segment
     size_t open_size_ = 0;        // Bytes written to current segment
+    // No closed segment precedes the next entries (the log was discarded), so
+    // nothing on disk would tell the index of an open segment on restart
+    bool unanchored_ = false;
 };
 
 } // namespace mochi_raft
