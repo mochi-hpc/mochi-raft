@@ -4,6 +4,8 @@
 #include <filesystem>
 #include <atomic>
 #include <array>
+#include <map>
+#include <algorithm>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -39,6 +41,24 @@ public:
         applied_count_.fetch_add(1);
         return 0;
     }
+    // Snapshot format: each command followed by '\n'
+    int snapshot(std::string& out) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        out.clear();
+        for (auto& cmd : applied_) out += cmd + '\n';
+        return 0;
+    }
+    int restore(std::string_view in) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        applied_.clear();
+        for (size_t end; (end = in.find('\n')) != std::string_view::npos;
+             in.remove_prefix(end + 1))
+            applied_.emplace_back(in.substr(0, end));
+        applied_count_.store(static_cast<int>(applied_.size()));
+        return 0;
+    }
+    // Forget everything, as a restarted process would
+    void clear() { restore({}); }
     int applied_count() const { return applied_count_.load(); }
     std::vector<std::string> applied() const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -163,6 +183,127 @@ protected:
     std::unique_ptr<mraft::MochiRaftServer> servers_[N];
     NoOpFsm fsms_[N];
 };
+
+// Start servers 0 and 1 only, and submit enough commands for the leader to take
+// a snapshot and discard the beginning of its log: server 2 then needs the
+// snapshot to catch up.
+class LaggingFollowerTest : public ClusterTest {
+protected:
+    void start_without_follower() {
+        create_and_bootstrap();
+        for (int i = 0; i < N; i++) {
+            servers_[i]->set_snapshot_threshold(10);
+            servers_[i]->set_snapshot_trailing(2);
+        }
+        ASSERT_EQ(servers_[0]->start(), 0);
+        ASSERT_EQ(servers_[1]->start(), 0);
+        ASSERT_TRUE(wait_for_leader());
+        submit(25);
+        ASSERT_GT(servers_[find_leader()]->log_start_index(), 2u);
+    }
+
+    void submit(int n) {
+        std::atomic<int> done{0};
+        for (int i = 0; i < n; i++) {
+            std::string payload = "cmd-" + std::to_string(submitted_++);
+            ASSERT_EQ(servers_[find_leader()]->submit(
+                mraft::MochiRaftBuffer{payload.data(), payload.size()},
+                false, [&done](int rv) { if (rv == 0) done++; }), 0);
+        }
+        ASSERT_TRUE(wait_until([&]() { return done.load() == n; }));
+    }
+
+    template <typename F> bool wait_until(F&& f) {
+        auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(10);
+        while (!f() && std::chrono::steady_clock::now() < deadline)
+            yield_ms(10);
+        return f();
+    }
+
+    void restart_follower() {
+        servers_[2]->shutdown();
+        servers_[2].reset();
+        fsms_[2].clear();
+        auto pool = engines_[2]->get_handler_pool();
+        servers_[2] = std::make_unique<mraft::MochiRaftServer>(
+            *engines_[2], abt_io_, 3, pool, pool, dirs_[2], fsms_[2]);
+        servers_[2]->set_snapshot_threshold(10);
+        servers_[2]->set_snapshot_trailing(2);
+        ASSERT_EQ(servers_[2]->start(), 0);
+    }
+
+    // The follower applied every command, and each entry it holds in its log
+    // is at the same index as on the leader
+    void check_follower() {
+        ASSERT_TRUE(wait_until([&]() {
+            return fsms_[2].applied_count() >= submitted_;
+        })) << "follower applied " << fsms_[2].applied_count()
+            << " of " << submitted_;
+        int leader = find_leader();
+        ASSERT_GE(leader, 0);
+        EXPECT_EQ(fsms_[2].applied(), fsms_[leader].applied());
+
+        raft_index last = servers_[leader]->commit_index();
+        ASSERT_TRUE(wait_until([&]() {
+            return servers_[2]->commit_index() >= last;
+        }));
+        yield_ms(100); // let them take their own snapshots
+        raft_index first = std::max(servers_[leader]->log_start_index(),
+                                    servers_[2]->log_start_index());
+        auto read_log = [&](int i) {
+            std::map<raft_index, std::string> log;
+            if (first > last) return log;
+            auto it = servers_[i]->entries(first, last);
+            while (it.advance()) log[it.current().index] = it.current().data;
+            return log;
+        };
+        EXPECT_EQ(read_log(2), read_log(leader));
+    }
+
+    int submitted_ = 0;
+};
+
+TEST_F(LaggingFollowerTest, InstallSnapshot) {
+    start_without_follower();
+    ASSERT_EQ(servers_[2]->start(), 0);
+    check_follower();
+
+    // Entries received after the snapshot are appended and applied
+    submit(5);
+    check_follower();
+
+    // and keep their index across a restart
+    restart_follower();
+    check_follower();
+    submit(5);
+    check_follower();
+}
+
+TEST_F(LaggingFollowerTest, RestartRightAfterInstallSnapshot) {
+    start_without_follower();
+    ASSERT_EQ(servers_[2]->start(), 0);
+    check_follower();
+
+    restart_follower();
+    submit(5);
+    check_follower();
+    restart_follower();
+    submit(1);
+    check_follower();
+}
+
+TEST_F(LaggingFollowerTest, SnapshotThatCannotBeStored) {
+    start_without_follower();
+    // A directory where the snapshot gets written makes storing it fail
+    ASSERT_TRUE(fs::create_directory(dirs_[2] + "/snapshot.tmp"));
+    ASSERT_EQ(servers_[2]->start(), 0);
+
+    EXPECT_TRUE(wait_until([&]() {
+        return servers_[2]->state() == RAFT_UNAVAILABLE;
+    }));
+    EXPECT_EQ(fsms_[2].applied_count(), 0);
+}
 
 TEST_F(ClusterTest, ThreeNodeElection) {
     create_and_bootstrap();

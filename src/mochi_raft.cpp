@@ -322,6 +322,22 @@ void MochiRaftServer::handle_update(struct raft_update& update) {
                 }
             }
 
+            // c-raft leaves the configuration and the content of the snapshot
+            // for us to fill in, from what was stored.
+            struct raft_snapshot_metadata snap_meta{};
+            std::string snap_data;
+            if (msg.type == RAFT_INSTALL_SNAPSHOT) {
+                auto& is = msg.install_snapshot;
+                if (storage_->snapshot_get(snap_meta, snap_data) != 0)
+                    continue; // c-raft will retry
+                is.last_index = snap_meta.index;
+                is.last_term  = snap_meta.term;
+                is.conf       = snap_meta.configuration;
+                is.conf_index = snap_meta.configuration_index;
+                is.data.base  = snap_data.data();
+                is.data.len   = snap_data.size();
+            }
+
             // Decide transport: RDMA if total entry payload exceeds threshold.
             size_t data_size = 0;
             if (msg.type == RAFT_APPEND_ENTRIES) {
@@ -337,6 +353,9 @@ void MochiRaftServer::handle_update(struct raft_update& update) {
                 network_->send_rdma(&msg, timeout_s);
             else
                 network_->send(&msg, 1);
+
+            if (msg.type == RAFT_INSTALL_SNAPSHOT)
+                raft_configuration_close(&snap_meta.configuration);
         }
     }
 
@@ -350,19 +369,22 @@ void MochiRaftServer::handle_update(struct raft_update& update) {
 
         if (snap.last) {
             // All chunks received — persist to disk and restore the FSM.
-            storage_->snapshot_put(
-                snap.metadata.index, snap.metadata.term,
-                snap.metadata.configuration_index, snap.metadata.configuration,
-                incoming_snapshot_buf_.data(), incoming_snapshot_buf_.size());
+            if (storage_->snapshot_put(
+                    snap.metadata.index, snap.metadata.term,
+                    snap.metadata.configuration_index,
+                    snap.metadata.configuration,
+                    incoming_snapshot_buf_.data(),
+                    incoming_snapshot_buf_.size()) != 0)
+                return fail("the snapshot");
+
+            // The snapshot replaces the whole log
+            if (storage_->reset(snap.metadata.index + 1) != 0)
+                return fail("the log");
 
             fsm_.restore(std::string_view(incoming_snapshot_buf_));
 
             last_applied_        = snap.metadata.index;
             last_snapshot_index_ = snap.metadata.index;
-
-            raft_index keep_from = (snap.metadata.index > snapshot_trailing_)
-                ? (snap.metadata.index - snapshot_trailing_ + 1) : 1;
-            storage_->discard_before(keep_from);
 
             incoming_snapshot_buf_.clear();
             incoming_snapshot_buf_.shrink_to_fit();

@@ -179,6 +179,13 @@ std::string Storage::segment_path(raft_index first, raft_index last) {
     return dir_ + "/" + buf;
 }
 
+std::string Storage::current_segment_path() {
+    // Without an anchor, the segment is written under a name that load()
+    // ignores, then renamed to its range
+    return unanchored_ ? dir_ + "/segment.tmp"
+                       : open_segment_path(open_counter_);
+}
+
 int Storage::scan_segments(std::vector<SegmentInfo>& segments) {
     segments.clear();
     DIR* d = opendir(dir_.c_str());
@@ -293,7 +300,7 @@ int Storage::load_segment(const SegmentInfo& seg,
 int Storage::ensure_open_segment() {
     if (open_fd_ >= 0) return 0;
 
-    std::string path = open_segment_path(open_counter_);
+    std::string path = current_segment_path();
     open_fd_ = abt_io_open(abt_io_, path.c_str(),
                            O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (open_fd_ < 0) return RAFT_IOERR;
@@ -313,12 +320,14 @@ int Storage::close_current_segment() {
 
     if (open_last_ >= open_first_) {
         // Rename open segment to closed segment
-        std::string old_path = open_segment_path(open_counter_);
+        std::string old_path = current_segment_path();
         std::string new_path = segment_path(open_first_, open_last_);
-        rename(old_path.c_str(), new_path.c_str());
+        if (rename(old_path.c_str(), new_path.c_str()) != 0)
+            return RAFT_IOERR;
+        unanchored_ = false;
     } else {
         // Empty segment — delete it
-        std::string path = open_segment_path(open_counter_);
+        std::string path = current_segment_path();
         unlink(path.c_str());
     }
 
@@ -389,6 +398,12 @@ int Storage::append(raft_index first_index,
         return RAFT_IOERR;
     }
 
+    // These entries must be in a segment named after its range
+    if (unanchored_) {
+        rv = close_current_segment();
+        if (rv != 0) return rv;
+    }
+
     // Add to in-memory cache
     for (unsigned i = 0; i < n; i++) {
         const struct raft_entry* e = &entries[i];
@@ -445,6 +460,8 @@ int Storage::truncate(raft_index from_index) {
         end_index[i] = next;
     }
 
+    bool anchored = false; // whether any segment survives
+
     // Process the segments from the last one, so that an interruption never
     // leaves a hole in the log.
     for (size_t i = segments.size(); i-- > 0;) {
@@ -469,7 +486,9 @@ int Storage::truncate(raft_index from_index) {
             }
         }
         // else: segment entirely before from_index — keep it
+        if (seg.first_index < from_index) anchored = true;
     }
+    if (!anchored && from_index > 1) unanchored_ = true;
 
     // Drop the truncated entries from the in-memory cache
     while (!entry_cache_.empty()
@@ -481,6 +500,28 @@ int Storage::truncate(raft_index from_index) {
     if (cache_start_index_ > from_index) cache_start_index_ = from_index;
 
     next_index_ = from_index;
+    return 0;
+}
+
+int Storage::reset(raft_index next_index) {
+    int rv = close_current_segment();
+    if (rv != 0) return rv;
+
+    std::vector<SegmentInfo> segments;
+    rv = scan_segments(segments);
+    if (rv != 0) return rv;
+
+    // From the last one, so that an interruption never leaves a hole
+    for (size_t i = segments.size(); i-- > 0;) {
+        if (unlink(segments[i].path.c_str()) != 0) return RAFT_IOERR;
+    }
+
+    for (auto& e : entry_cache_) {
+        if (e.buf.base) raft_free(e.buf.base);
+    }
+    entry_cache_.clear();
+    cache_start_index_ = next_index_ = next_index;
+    unanchored_ = true;
     return 0;
 }
 
@@ -553,8 +594,28 @@ int Storage::load(raft_term* term, raft_id* voted_for,
         }
     }
 
+    // A log that is empty, ends before the snapshot, or disagrees with it (the
+    // server stopped while installing it) is replaced by the snapshot
+    unanchored_ = false;
+    raft_index first = seg_start > 0 ? seg_start : 1;
+    struct raft_snapshot_metadata snap{};
+    std::string snap_data;
+    if (snapshot_get(snap, snap_data) == 0) {
+        raft_configuration_close(&snap.configuration);
+        if (all_entries.empty() || snap.index >= first + all_entries.size()
+            || (snap.index >= first
+                && all_entries[snap.index - first].term != snap.term)) {
+            for (auto& e : all_entries)
+                if (e.buf.base) raft_free(e.buf.base);
+            all_entries.clear();
+            first = snap.index + 1;
+            rv = reset(first);
+            if (rv != 0) return rv;
+        }
+    }
+
     // Set outputs
-    *start_index = seg_start > 0 ? seg_start : 1;
+    *start_index = first;
 
     if (all_entries.empty()) {
         *entries = nullptr;
@@ -689,9 +750,10 @@ int Storage::snapshot_put(raft_index index, raft_term term,
     if (fd < 0) return RAFT_IOERR;
 
     ssize_t nw = abt_io_pwrite(abt_io_, fd, image.data(), image.size(), 0);
-    abt_io_fdatasync(abt_io_, fd);
+    int sync_rv = abt_io_fdatasync(abt_io_, fd);
     abt_io_close(abt_io_, fd);
-    if (nw != static_cast<ssize_t>(image.size())) return RAFT_IOERR;
+    if (nw != static_cast<ssize_t>(image.size()) || sync_rv != 0)
+        return RAFT_IOERR;
 
     if (rename(tmp_path.c_str(), dst_path.c_str()) != 0) return RAFT_IOERR;
     return 0;
